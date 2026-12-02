@@ -30,3 +30,9 @@ canvas { max-width:100%; margin-top:12px; border:1px solid var(--line); border-r
 dl { display:grid; grid-template-columns:140px 1fr; gap:8px 14px; margin:0 0 14px; } dt { color:var(--muted); } dd { margin:0; }
 #toast { position:fixed; bottom:24px; left:50%; transform:translateX(-50%); background:#172033; color:#fff; padding:11px 18px; border-radius:8px; max-width:90vw; }
 #toast.err { background:var(--bad); }
+.photos { display:flex; flex-wrap:wrap; gap:10px; }
+.photo { width:150px; font-size:12px; display:flex; flex-direction:column; gap:4px; }
+.photo .muted { font-size:11px; }
+.thumb { width:150px; height:110px; object-fit:cover; border-radius:6px; border:1px solid var(--line); background:#eef1f6; }
+.preview { display:block; max-width:360px; max-height:300px; margin-top:12px; border:1px solid var(--line); border-radius:6px; }
+.warnline { color:var(--bad); font-weight:600; }

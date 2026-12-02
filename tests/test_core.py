@@ -96,3 +96,65 @@ def test_simulated_screen_shot_auto_and_manual():
     manual = ENG.extract(shot, corners=quad, page_sizes=[A4])
     assert auto.ok and auto.token == token
     assert manual.ok and manual.token == token
+
+
+# ---------------------------------------------------------------- 중고거래 프로파일 (64비트, BCH(127,64))
+from wm_core import WMConfig  # noqa: E402
+from wm_core import phash as PH  # noqa: E402
+from wm_core.register import ReferenceFeatures  # noqa: E402
+
+MKT = WatermarkEngine(KEY, WMConfig.marketplace())
+
+
+def test_bch127_64_corrects_up_to_10_errors_and_rejects_random():
+    code = bch.BCH127_64
+    assert (code.n, code.k, code.t) == (127, 64, 10)
+    rng = np.random.default_rng(3)
+    for _ in range(200):
+        msg = rng.integers(0, 2, 64).astype(np.uint8)
+        cw = code.encode(msg)
+        e = int(rng.integers(0, 11))
+        r = cw.copy()
+        r[rng.choice(127, e, replace=False)] ^= 1
+        out, n = code.decode(r)
+        assert (out == msg).all() and n == e
+    accepted = 0
+    for _ in range(1000):
+        try:
+            code.decode(rng.integers(0, 2, 127).astype(np.uint8))
+            accepted += 1
+        except bch.BCHDecodeError:
+            pass
+    assert accepted == 0  # 무작위 수신어가 복호될 확률 약 2.5e-5
+
+
+def test_marketplace_profile_roundtrip():
+    assert MKT.token_bytes == 8 and MKT.tile == 208
+    photo, token = synth.product_photo(8), os.urandom(8)
+    wm = MKT.embed(photo, token)
+    assert M.psnr(photo, wm) >= 36.0
+    res = MKT.extract(wm, detect_pages=False)
+    assert res.ok and res.token == token and res.repetitions >= 20
+    assert not ENG.extract(wm).ok  # 문서 프로파일로는 안 읽힌다
+
+
+def test_mirrored_copy_needs_flip():
+    photo, token = synth.product_photo(9), os.urandom(8)
+    flipped = A.jpeg(A.mirror(MKT.embed(photo, token)), 80)
+    assert not MKT.extract(flipped, detect_pages=False).ok
+    res = MKT.extract(flipped, flip=True, detect_pages=False)
+    assert res.ok and res.token == token and res.view.startswith("flip:")
+
+
+def test_app_screenshot_recovered_with_reference():
+    photo, token = synth.product_photo(10), os.urandom(8)
+    shot = A.app_screenshot(MKT.embed(photo, token), seed=2, crop_frac=0.5)
+    res, align = MKT.extract_with_reference(shot, ReferenceFeatures.of(photo))
+    assert res.ok and res.token == token and align.inliers >= 40
+
+
+def test_phash_matches_recompressed_and_mirrored():
+    a = synth.product_photo(11)
+    assert PH.distance(PH.phash(a), PH.phash(A.jpeg(A.resize(a, 0.5), 60))) <= PH.DUPLICATE_DISTANCE
+    assert min(PH.distance(h, PH.phash(A.mirror(a))) for h in PH.phash_pair(a)) == 0
+    assert PH.distance(PH.phash(a), PH.phash(synth.product_photo(12))) > PH.DUPLICATE_DISTANCE

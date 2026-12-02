@@ -80,3 +80,72 @@ def screen_shoot(img: np.ndarray, seed: int = 0, level: float = 1.0, out_long: i
     shot += rng.normal(0, 2.5 * level, shot.shape).astype(np.float32)
     shot = np.clip(shot, 0, 255).astype(np.uint8)
     return jpeg(shot, 85), quad
+
+
+# ---------------------------------------------------------------- 중고거래 사진 도용 시나리오
+def mirror(img: np.ndarray) -> np.ndarray:
+    """좌우 반전 (도용 사진을 원본과 다르게 보이려고 흔히 쓴다)."""
+    return cv2.flip(img, 1)
+
+
+def color_filter(img: np.ndarray, saturation: float = 1.3, warmth: float = 12.0, gamma: float = 0.9) -> np.ndarray:
+    """SNS·카메라 앱 필터 근사: 채도 변경 + 색온도(따뜻하게) + 감마."""
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV).astype(np.float32)
+    hsv[..., 1] = np.clip(hsv[..., 1] * saturation, 0, 255)
+    out = cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR).astype(np.float32)
+    out[..., 2] += warmth
+    out[..., 0] -= warmth
+    out = 255.0 * np.power(np.clip(out, 0, 255) / 255.0, gamma)
+    return np.clip(out, 0, 255).astype(np.uint8)
+
+
+def text_overlay(img: np.ndarray, seed: int = 0) -> np.ndarray:
+    """도용자가 덧붙이는 글자·스티커 (가격, '직거래', 자기 워터마크 등)."""
+    rng = np.random.default_rng(seed)
+    out = img.copy()
+    h, w = out.shape[:2]
+    for text in ("SALE 50,000", "direct deal only", "@my_shop"):
+        org = (int(rng.integers(10, max(11, w // 2))), int(rng.integers(40, h - 10)))
+        cv2.putText(out, text, org, cv2.FONT_HERSHEY_DUPLEX, w / 900, (255, 255, 255), max(2, w // 300), cv2.LINE_AA)
+    x0, y0 = int(w * 0.65), int(h * 0.75)
+    cv2.rectangle(out, (x0, y0), (min(w - 5, x0 + w // 4), min(h - 5, y0 + h // 8)), (40, 40, 220), -1)
+    return out
+
+
+PHONE_SCREENS = ((1170, 2532), (1290, 2796), (828, 1792), (1080, 2340))
+
+
+def app_screenshot(img: np.ndarray, seed: int = 0, screen=None, top_frac: float = 0.12,
+                   crop_frac: float = 1.0) -> np.ndarray:
+    """중고거래 앱의 판매글 화면 캡처 근사.
+
+    사진이 화면 폭에 맞춰 확대·축소돼 상단 바 아래에 놓이고, 아래에 제목·가격 글자가 있다.
+    crop_frac < 1 이면 사진의 가운데 부분만 보이도록 잘린 상태(캐러셀 확대·스크롤)를 흉내 낸다.
+    PNG 캡처를 메신저로 보낸 상황처럼 JPEG 85 로 마무리한다.
+    """
+    rng = np.random.default_rng(seed)
+    sw, sh = screen or PHONE_SCREENS[int(rng.integers(len(PHONE_SCREENS)))]
+    canvas = np.full((sh, sw, 3), 250, np.uint8)
+    top = int(sh * top_frac)
+    canvas[:top] = (245, 245, 245)
+    cv2.putText(canvas, "9:41", (40, int(top * 0.35)), cv2.FONT_HERSHEY_SIMPLEX, sw / 900, (20, 20, 20), 2, cv2.LINE_AA)
+    cv2.putText(canvas, "< Back", (40, int(top * 0.85)), cv2.FONT_HERSHEY_SIMPLEX, sw / 800, (20, 20, 20), 2,
+                cv2.LINE_AA)
+    photo = img
+    if crop_frac < 1.0:
+        h, w = img.shape[:2]
+        ch, cw = int(h * np.sqrt(crop_frac)), int(w * np.sqrt(crop_frac))
+        y0, x0 = (h - ch) // 2, (w - cw) // 2
+        photo = img[y0:y0 + ch, x0:x0 + cw]
+    h, w = photo.shape[:2]
+    s = sw / w
+    ph = min(int(round(h * s)), sh - top - 200)
+    shown = cv2.resize(photo, (sw, int(round(h * s))), interpolation=cv2.INTER_AREA if s < 1 else cv2.INTER_CUBIC)
+    canvas[top:top + ph] = shown[:ph]
+    y = top + ph + 70
+    for line in ("Used camera, like new", "50,000 KRW", "Seoul - 3 min ago"):
+        if y > sh - 20:
+            break
+        cv2.putText(canvas, line, (40, y), cv2.FONT_HERSHEY_SIMPLEX, sw / 700, (30, 30, 30), 2, cv2.LINE_AA)
+        y += 80
+    return jpeg(canvas, 85)

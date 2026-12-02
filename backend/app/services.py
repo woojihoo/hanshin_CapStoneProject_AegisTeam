@@ -9,90 +9,34 @@
 from __future__ import annotations
 
 import hashlib
-import hmac
 import json
-import secrets
-import sqlite3
-import threading
 import uuid
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional, Sequence
 
 import cv2
 import numpy as np
-from cryptography.exceptions import InvalidTag
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from wm_core import TOKEN_BYTES, WatermarkEngine
+from wm_core import TOKEN_BYTES, WatermarkEngine, WMConfig
 
 from . import pdf_utils
 from .config import Settings
-from .db import APP_SCHEMA, VAULT_SCHEMA, connect, init_db
+from .db import APP_SCHEMA, connect
+from .ledger import GENESIS, STATUS_LABELS, LedgerCore, ServiceError, _now  # noqa: F401 (재노출)
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".webp"}
-GENESIS = "0" * 64
-
-STATUS_LABELS = {
-    "identified": "배포 대상 식별",
-    "undecidable": "판정 불가 (재촬영)",
-    "unissued": "미발급 토큰 (오탐 처리)",
-    "tampered": "기록 위·변조 경고",
-}
 
 
-class ServiceError(Exception):
-    def __init__(self, status: int, message: str):
-        super().__init__(message)
-        self.status = status
-        self.message = message
+class ForensicService(LedgerCore):
+    """기업 문서 시나리오 (논문 사양: 24비트 토큰, PDF·이미지 배포본)."""
 
-
-def _now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
-
-
-def _sha256(*parts: str) -> str:
-    return hashlib.sha256("\x1f".join(parts).encode("utf-8")).hexdigest()
-
-
-def _ledger_hash(prev: str, row_id: int, token_index: str, enc_subject: bytes, document_id: str, issued_at: str) -> str:
-    return _sha256(prev, str(row_id), token_index, enc_subject.hex(), document_id, issued_at)
-
-
-def _aad(token_index: str, document_id: str, issued_at: str) -> bytes:
-    return f"{token_index}|{document_id}|{issued_at}".encode("utf-8")
-
-
-class ForensicService:
     def __init__(self, settings: Settings):
-        self.s = settings
+        super().__init__(settings, settings.data_dir / "app.db", settings.data_dir / "vault.db", APP_SCHEMA)
         self.doc_dir = settings.data_dir / "documents"
-        self.app_db = settings.data_dir / "app.db"
-        self.vault_db = settings.data_dir / "vault.db"
         self.doc_dir.mkdir(parents=True, exist_ok=True)
-        init_db(self.app_db, APP_SCHEMA)
-        init_db(self.vault_db, VAULT_SCHEMA)
-        self.engine = WatermarkEngine(settings.wm_key)
-        self._aes = AESGCM(settings.enc_key)
-        self._lock = threading.Lock()
+        self.engine = WatermarkEngine(settings.wm_key, WMConfig.document())
 
     # ------------------------------------------------------------ 내부 도구
-    def token_index(self, token: bytes) -> str:
-        """토큰의 HMAC 색인. 원장은 토큰 원문 대신 이 값으로만 조회한다."""
-        return hmac.new(self.s.hmac_key, token, hashlib.sha256).hexdigest()
-
-    def _audit(self, actor: str, action: str, detail: dict) -> None:
-        payload = json.dumps(detail, ensure_ascii=False, sort_keys=True)
-        with self._lock, connect(self.app_db) as con:
-            row = con.execute("SELECT entry_hash FROM audit_log ORDER BY id DESC LIMIT 1").fetchone()
-            prev = row["entry_hash"] if row else GENESIS
-            ts = _now()
-            con.execute(
-                "INSERT INTO audit_log(ts, actor, action, detail, prev_hash, entry_hash) VALUES (?,?,?,?,?,?)",
-                (ts, actor, action, payload, prev, _sha256(prev, ts, actor, action, payload)),
-            )
-
     def _get_document(self, document_id: str):
         with connect(self.app_db) as con:
             row = con.execute("SELECT * FROM documents WHERE id=?", (document_id,)).fetchone()
@@ -188,30 +132,7 @@ class ForensicService:
             raise ServiceError(400, "subject_id(사번 또는 판매글 ID)는 필수입니다.")
         row = self._get_document(document_id)
         pages = self._load_pages(row["kind"], self._doc_path(row).read_bytes())
-        plain = json.dumps(subject, ensure_ascii=False).encode("utf-8")
-
-        with self._lock:
-            for _ in range(16):  # 24비트 공간: 충돌하면 새로 뽑는다
-                token = secrets.token_bytes(TOKEN_BYTES)
-                index = self.token_index(token)
-                issued_at = _now()
-                nonce = secrets.token_bytes(12)
-                enc = nonce + self._aes.encrypt(nonce, plain, _aad(index, document_id, issued_at))
-                try:
-                    with connect(self.vault_db) as con:
-                        last = con.execute("SELECT id, row_hash FROM ledger ORDER BY id DESC LIMIT 1").fetchone()
-                        prev = last["row_hash"] if last else GENESIS
-                        row_id = (last["id"] + 1) if last else 1
-                        con.execute(
-                            "INSERT INTO ledger(id, token_index, enc_subject, document_id, issued_at, prev_hash, row_hash)"
-                            " VALUES (?,?,?,?,?,?,?)",
-                            (row_id, index, enc, document_id, issued_at, prev,
-                             _ledger_hash(prev, row_id, index, enc, document_id, issued_at)))
-                    break
-                except sqlite3.IntegrityError:
-                    continue
-            else:
-                raise ServiceError(503, "토큰 발급에 실패했습니다 (색인 충돌 반복).")
+        token, index, _ = self._ledger_append(document_id, subject, TOKEN_BYTES)
 
         scale = pdf_utils.PDF_TYPES.get(row["doc_type"], {}).get("strength_scale", 1.0)
         marked = [self.engine.embed(p, token, strength=self.s.strength * scale) for p in pages]
@@ -227,40 +148,6 @@ class ForensicService:
         self._audit(actor, "token.issue", {"document_id": document_id, "token_ref": index[:16],
                                            "output_sha256": hashlib.sha256(data).hexdigest()})
         return name, data, mime, index[:16]
-
-    def list_tokens(self) -> list:
-        """발급 이력 (신원 정보 제외)."""
-        with connect(self.vault_db) as con:
-            rows = con.execute("SELECT id, token_index, document_id, issued_at FROM ledger ORDER BY id DESC").fetchall()
-        return [{"id": r["id"], "token_ref": r["token_index"][:16], "document_id": r["document_id"],
-                 "issued_at": r["issued_at"]} for r in rows]
-
-    # ------------------------------------------------------------ /verify
-    def verify_ledger(self) -> dict:
-        """발급 원장 해시 체인 검증: 행을 고치거나 지우거나 끼워 넣으면 실패한다."""
-        prev = GENESIS
-        with connect(self.vault_db) as con:
-            rows = con.execute("SELECT * FROM ledger ORDER BY id").fetchall()
-        for expected_id, r in enumerate(rows, 1):
-            if (r["id"] != expected_id or r["prev_hash"] != prev or r["row_hash"] != _ledger_hash(
-                    prev, r["id"], r["token_index"], bytes(r["enc_subject"]), r["document_id"], r["issued_at"])):
-                return {"ok": False, "entries": len(rows), "broken_at": r["id"]}
-            prev = r["row_hash"]
-        return {"ok": True, "entries": len(rows), "broken_at": None, "head": prev}
-
-    def verify_audit(self) -> dict:
-        prev = GENESIS
-        with connect(self.app_db) as con:
-            rows = con.execute("SELECT * FROM audit_log ORDER BY id").fetchall()
-        for r in rows:
-            if r["prev_hash"] != prev or r["entry_hash"] != _sha256(prev, r["ts"], r["actor"], r["action"], r["detail"]):
-                return {"ok": False, "entries": len(rows), "broken_at": r["id"]}
-            prev = r["entry_hash"]
-        return {"ok": True, "entries": len(rows), "broken_at": None, "head": prev}
-
-    def verify(self) -> dict:
-        ledger, audit = self.verify_ledger(), self.verify_audit()
-        return {"ok": ledger["ok"] and audit["ok"], "ledger": ledger, "audit": audit}
 
     # ------------------------------------------------------------ /trace
     def trace(self, image_bytes: bytes, corners: Optional[Sequence[Sequence[float]]] = None, deep: bool = False,
@@ -281,8 +168,7 @@ class ForensicService:
             status = "undecidable"
         else:
             index = self.token_index(res.token)
-            with connect(self.vault_db) as con:
-                vrow = con.execute("SELECT * FROM ledger WHERE token_index=?", (index,)).fetchone()
+            vrow = self._ledger_row(index)
             steps["issued"] = vrow is not None
             if vrow is None:
                 status = "unissued"
@@ -339,19 +225,14 @@ class ForensicService:
             raise ServiceError(409, "배포 대상이 식별된 기록만 열람할 수 있습니다.")
         if not self.verify_ledger()["ok"]:
             raise ServiceError(409, "발급 원장의 해시 체인이 깨져 있어 열람할 수 없습니다.")
-        with connect(self.vault_db) as con:
-            v = con.execute("SELECT * FROM ledger WHERE token_index=?", (t["token_index"],)).fetchone()
+        v = self._ledger_row(t["token_index"])
         if v is None:
             raise ServiceError(404, "원장 기록을 찾을 수 없습니다.")
-        enc = bytes(v["enc_subject"])
-        try:
-            plain = self._aes.decrypt(enc[:12], enc[12:], _aad(v["token_index"], v["document_id"], v["issued_at"]))
-        except InvalidTag:
-            raise ServiceError(409, "암호문 인증에 실패했습니다 (기록 위·변조 의심).")
+        subject = self._ledger_open(v)
         self._audit(actor, "identity.reveal", {"trace_id": trace_id, "token_ref": t["token_index"][:16],
                                                "reason": reason.strip()})
         return {"trace_id": trace_id, "token_ref": t["token_index"][:16], "document_id": v["document_id"],
-                "issued_at": v["issued_at"], "subject": json.loads(plain.decode("utf-8"))}
+                "issued_at": v["issued_at"], "subject": subject}
 
     def list_traces(self, limit: int = 100) -> list:
         with connect(self.app_db) as con:
@@ -364,8 +245,3 @@ class ForensicService:
             d["status_label"] = STATUS_LABELS.get(d["status"], d["status"])
             out.append(d)
         return out
-
-    def list_audit(self, limit: int = 200) -> list:
-        with connect(self.app_db) as con:
-            rows = con.execute("SELECT * FROM audit_log ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
-        return [{**dict(r), "detail": json.loads(r["detail"])} for r in rows]
