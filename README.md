@@ -5,7 +5,14 @@
 도용 신고가 들어오면 신고 이미지에서 토큰을 찾아 원 판매자와 신고된 판매자를 비교해 **도용 여부**를 판정합니다.
 
 > 워터마킹 엔진과 발급 원장 설계는 2026 한국디지털콘텐츠학회 추계종합학술대회 발표 논문(우지호·최강의·박경모)의 **문서 포렌식 마킹**(스마트폰 촬영 유출 추적, 24비트 토큰) 사양을 따르며,
-> 이를 중고거래 사진 도용 시나리오로 확장했습니다. 논문 원 사양(기업 문서)은 코드에 그대로 남아 있어 재현할 수 있습니다 — [부록](#부록-기업-문서-시나리오-논문-원-사양).
+> 이를 중고거래 사진 도용 시나리오로 확장했습니다. 논문 원 사양인 **기업 문서 유출 추적**도 같은 서버와 관제 UI 에서 함께 동작합니다 — [부록](#부록-기업-문서-시나리오-논문-원-사양).
+
+| 시스템 | 관제 화면 | API | 토큰 · 부호 |
+|---|---|---|---|
+| 중고거래 사진 도용 추적 | `/` (index.html) | `/api/...` | 사진별 64비트 · BCH(127,64) |
+| 기업 문서 유출 추적 (논문 원 사양) | `/document.html` | `/api/doc/...` | 배포본별 24비트 · BCH(63,24) |
+
+관제 화면 위쪽의 전환 버튼으로 두 시스템을 오갑니다. 키(워터마크·HMAC·AES·관리자)는 공유하지만 발급 원장과 감사 로그는 시스템마다 따로입니다.
 
 ## 문서 시나리오에서 바뀐 점
 
@@ -30,8 +37,8 @@
 | 경로 | 내용 | 담당 |
 |---|---|---|
 | `wm_core/` | 워터마킹 엔진. `engine.py`(DWT LL·DCT 계수 쌍 삽입/추출, 문서·중고거래 프로파일), `bch.py`(BCH(63,24)·BCH(127,64)), `register.py`(원본 특징점 정합), `phash.py`(지각 해시), `rectify.py`(페이지 원근 보정), `attacks.py`(공격 시뮬레이션) | 우지호 |
-| `backend/app/` | FastAPI REST API. `market.py`(중고거래 서비스: 판매글 등록·등록 전 검사·도용 판정), `ledger.py`(해시 체인 발급 원장·AES-GCM·감사 로그 공통 계층), `services.py`·`pdf_utils.py`(기업 문서 서비스, 논문 재현용) | 최강의 |
-| `frontend/` | 관제 웹 UI (판매글 등록, 도용 신고 분석, 감사 로그) | 박경모 |
+| `backend/app/` | FastAPI REST API. `market.py`(중고거래 서비스: 판매글 등록·등록 전 검사·도용 판정), `ledger.py`(해시 체인 발급 원장·AES-GCM·감사 로그 공통 계층), `services.py`·`pdf_utils.py`(기업 문서 유출 추적 서비스, `/api/doc`) | 최강의 |
+| `frontend/` | 관제 웹 UI. `index.html`·`app.js`(중고거래: 판매글 등록, 도용 신고 분석, 감사 로그), `document.html`·`document.js`(기업 문서: 원본 등록·배포, 유출 역추적, 감사 로그) | 박경모 |
 | `eval/` | 모의 공격 평가 스크립트와 결과(`eval/results/`) | 박경모 |
 | `scripts/` | `cli.py`(서버 없이 삽입/추출, `--profile marketplace`), `gen_keys.py`(운영 키 생성), PDF 샘플·데모(문서 시나리오) | 공통 |
 | `tests/` | 단위·통합 테스트 | 공통 |
@@ -46,7 +53,8 @@ uvicorn backend.app.main:app --reload                   # 프로젝트 루트에
 
 브라우저에서 <http://localhost:8000> 을 열고 오른쪽 위에 관리자 API 키를 입력합니다.
 환경변수 키가 없으면 처음 실행 때 `data/dev_keys.json` 이 만들어지며, 그 안의 `admin_key` 가 개발용 API 키입니다.
-중고거래 데이터는 `data/market/` (업무 DB `app.db`, 발급 원장 `vault.db`, 원본·게시본 사진 `photos/`)에 저장됩니다. API 문서는 <http://localhost:8000/docs> 입니다.
+중고거래 데이터는 `data/market/` (업무 DB `app.db`, 발급 원장 `vault.db`, 원본·게시본 사진 `photos/`), 기업 문서 데이터는 `data/` (`app.db`, `vault.db`, 원본 `documents/`)에 저장됩니다.
+기업 문서 관제 화면은 <http://localhost:8000/document.html>, API 문서는 <http://localhost:8000/docs> 입니다.
 
 Docker:
 
@@ -117,6 +125,18 @@ python eval/run_eval.py --n 20                               # 기업 문서 (�
 | POST | `/api/traces/{id}/reveal` | 원 판매자 열람 (JSON: `reason`, 워터마크로 식별된 기록만) |
 | GET | `/api/audit` | 감사 로그 조회 |
 
+기업 문서 유출 추적 (논문 원 사양):
+
+| 메서드 | 경로 | 설명 |
+|---|---|---|
+| POST | `/api/doc/documents` | 원본 등록 (multipart: `file`=PDF·이미지, `title`) |
+| GET | `/api/doc/documents` | 등록된 원본 목록 (PDF 유형, 페이지 수, 발급 수) |
+| POST | **`/api/doc/issue`** | 수령자별 24비트 토큰 발급 + 배포본 내려받기 (JSON: `document_id`, `subject_id`, 선택 `subject_name`·`department`·`note`, 응답 헤더 `X-Token-Ref`) |
+| POST | **`/api/doc/trace`** | 유출 촬영본 역추적 (multipart: `file`, 선택 `corners`=[[x,y]×4] 좌상·우상·우하·좌하, `deep`) |
+| GET | **`/api/doc/verify`** | 문서 발급 원장·감사 로그 해시 체인 검증 |
+| GET | `/api/doc/tokens` · `/api/doc/traces` · `/api/doc/audit` | 발급 이력 · 분석 이력 · 감사 로그 |
+| POST | `/api/doc/traces/{id}/reveal` | 수령자 신원 열람 (JSON: `reason`) |
+
 ## 보안 설계
 
 - 사진에는 무작위 64비트 토큰만 들어가며 토큰에서 판매자를 계산할 수 없습니다.
@@ -171,7 +191,9 @@ python scripts/cli.py --profile marketplace extract 도용본.jpg --size 1080x10
 ## 부록: 기업 문서 시나리오 (논문 원 사양)
 
 논문의 문서 포렌식 마킹(스마트폰 촬영 유출 추적, 배포본별 24비트 토큰, PDF 지원)은 `backend/app/services.py` 의 `ForensicService` 와
-`WMConfig.document()` 프로파일로 그대로 남아 있습니다. 웹 서비스는 중고거래 흐름으로 바뀌었으므로 문서 시나리오는 스크립트와 테스트로 재현합니다.
+`WMConfig.document()` 프로파일로 동작하며, 웹에서는 **기업 문서 관제 화면(`/document.html`)과 `/api/doc/*`** 로 씁니다.
+흐름: 원본 등록(PDF·이미지) → 수령자(사번·이름·부서)별 배포본 발급 → 화면 촬영본 업로드(페이지 자동 검출, 실패 시 네 꼭짓점 클릭) → 배포 대상 식별 → 사유 입력 후 수령자 열람.
+스크립트로도 재현할 수 있습니다.
 
 ```bash
 python scripts/make_sample_pdfs.py     # samples/original 에 유형별 샘플 3개 (내용은 가상)
