@@ -29,9 +29,7 @@ class Settings:
     hmac_key: bytes
     enc_key: bytes            # AES-256-GCM 키 (32바이트)
     admin_key: str
-    dpi: int = 150
-    strength: float = 1.0     # 삽입 강도 배율 (1.0 = 문서 PSNR 38dB 이상 기준값)
-    jpeg_quality: int = 92
+    strength: float = 1.0     # 삽입 강도 배율 (1.0 = 기본, 사진 PSNR 약 37dB)
     max_side: int = 1280      # 중고거래 사진 정규화: 긴 변 상한 (게시용 해상도)
     max_candidates: int = 20  # 역추적 때 특징점 정합을 시도할 등록 사진 수 상한
 
@@ -85,9 +83,7 @@ def load_settings(data_dir: Optional[Path] = None) -> Settings:
         hmac_key=bytes.fromhex(env["hmac_key"]),
         enc_key=parse_aes_key(env["enc_key"]),
         admin_key=env["admin_key"],
-        dpi=int(os.environ.get("WM_DPI", "150")),
         strength=float(os.environ.get("WM_STRENGTH", "1.0")),
-        jpeg_quality=int(os.environ.get("WM_JPEG_QUALITY", "92")),
         max_side=int(os.environ.get("WM_MAX_SIDE", "1280")),
         max_candidates=int(os.environ.get("WM_MAX_CANDIDATES", "20")),
     )

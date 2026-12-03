@@ -1,4 +1,4 @@
-"""발급 원장(해시 체인 + AES-GCM)과 감사 로그 — 문서 서비스와 중고거래 서비스가 함께 쓰는 공통 계층.
+"""발급 원장(해시 체인 + AES-GCM)과 감사 로그 — 중고거래 서비스의 기록 계층.
 
 발급 원장(vault.db) 각 행 = 토큰 HMAC 색인 + AES-256-GCM 으로 암호화한 대상 정보 + 직전 행 해시.
 토큰 원문은 저장하지 않고, 행을 고치거나 지우거나 끼워 넣으면 verify_ledger 가 실패한다.
@@ -25,7 +25,7 @@ from .db import VAULT_SCHEMA, connect, init_db
 GENESIS = "0" * 64
 
 STATUS_LABELS = {
-    "identified": "배포 대상 식별",
+    "identified": "원본 식별",
     "undecidable": "판정 불가 (재촬영)",
     "unissued": "미발급 토큰 (오탐 처리)",
     "tampered": "기록 위·변조 경고",

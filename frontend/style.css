@@ -36,7 +36,3 @@ dl { display:grid; grid-template-columns:140px 1fr; gap:8px 14px; margin:0 0 14p
 .thumb { width:150px; height:110px; object-fit:cover; border-radius:6px; border:1px solid var(--line); background:#eef1f6; }
 .preview { display:block; max-width:360px; max-height:300px; margin-top:12px; border:1px solid var(--line); border-radius:6px; }
 .warnline { color:var(--bad); font-weight:600; }
-.systems { display:flex; gap:4px; background:#0e1524; padding:4px; border-radius:9px; }
-.systems a { color:#aab4c8; text-decoration:none; padding:7px 14px; border-radius:7px; font-size:14px; font-weight:600; }
-.systems a:hover { color:#fff; }
-.systems a.active { background:var(--accent); color:#fff; }
