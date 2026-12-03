@@ -1,6 +1,10 @@
-"""비가시성 워터마크 삽입/추출 엔진 (논문 사양).
+"""비가시성 워터마크 삽입/추출 엔진.
 
-토큰   : 배포본별 무작위 24비트 가명 토큰 -> BCH(63,24) 부호화 (7비트 정정)
+프로파일 (WMConfig)
+  document()    : 논문 사양. 배포본별 24비트 가명 토큰 -> BCH(63,24) (7비트 정정), 10x10 블록(160px) 타일
+  marketplace() : 중고거래 사진. 사진별 64비트 토큰 -> BCH(127,64) (10비트 정정), 13x13 블록(208px) 타일
+                  (사진 수백만 장 규모에서 24비트는 우연 일치·토큰 고갈 문제가 있어 확장)
+
 삽입   : 휘도 Y -> 1단계 Haar DWT -> LL 대역 -> 8x8 블록 DCT.
          블록마다 중주파 계수 쌍 (A, B) 의 대소 관계로 1비트를 표현한다.
          비트 1 이면 A - B >= margin, 비트 0 이면 B - A >= margin 이 되도록 두 계수를 반씩 옮긴다.
@@ -8,13 +12,15 @@
 반복   : (tile x tile) 블록 = 부호어 63비트 + 동기(템플릿) 비트. 이 타일을 페이지 전체에 반복 삽입한다.
 역추적 : 원근 보정(페이지 경계 검출 / 꼭짓점 지정) -> 동기 템플릿 상관으로 블록 위치 동기
          -> 반복된 타일마다 계수 쌍 대소로 비트 판정 -> 비트별 다수결 -> BCH 복호.
+         중고거래 사진은 좌우 반전본도 시도하고(flip), 등록 원본과 특징점 정합(extract_with_reference)으로
+         앱 화면 캡처·재촬영본의 기하를 원본 좌표로 되돌린 뒤 추출한다.
 """
 from __future__ import annotations
 
 import hashlib
 import hmac
 from dataclasses import dataclass
-from typing import Iterable, Optional, Sequence
+from typing import Iterable, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -22,9 +28,10 @@ import numpy as np
 from . import bch
 from .dwt import dwt2, idwt2
 from .rectify import detect_page_quads, quad_aspect, warp_quad
+from .register import Alignment, ReferenceFeatures, align
 
 BLOCK = 8  # LL 대역 DCT 블록 크기 (원본 16x16 픽셀)
-TOKEN_BYTES = bch.K // 8  # 3바이트 = 24비트
+TOKEN_BYTES = bch.K // 8  # 문서 프로파일 기본값: 3바이트 = 24비트
 
 # 중주파 계수 쌍 (u, v): 대각선 대칭인 두 계수를 묶어 밝기·대비 변화에 같이 움직이게 한다.
 PAIRS = (((1, 2), (2, 1)), ((1, 3), (3, 1)), ((2, 3), (3, 2)))
@@ -38,6 +45,17 @@ class WMConfig:
     white_scale: float = 0.6     # 흰 배경 블록 강도 배율
     headroom: float = 1.5        # 흰색(255) 포화 방지용 계조 압축 (밝기 단계)
     sync_gate: float = 5.5       # 동기 상관 피크 z-score 임계값
+    code: str = "bch63_24"       # 오류정정 부호 (bch.CODES 키)
+
+    @classmethod
+    def document(cls, **kw) -> "WMConfig":
+        """논문 사양: 24비트 토큰, BCH(63,24), 160px 타일."""
+        return cls(**kw)
+
+    @classmethod
+    def marketplace(cls, **kw) -> "WMConfig":
+        """중고거래 사진: 64비트 토큰, BCH(127,64), 208px 타일 (부호 127블록 + 동기 42블록)."""
+        return cls(**{"tile_blocks": 13, "code": "bch127_64", **kw})
 
 
 @dataclass
@@ -81,16 +99,18 @@ class WatermarkEngine:
         if len(key) < 16:
             raise ValueError("watermark key must be at least 16 bytes")
         self.cfg = cfg = config
+        self.code = code = bch.CODES[cfg.code]
+        self.token_bytes = code.token_bytes
         self.tb = tb = cfg.tile_blocks
         self.n_blocks = tb * tb
-        if self.n_blocks <= bch.N + 16:
-            raise ValueError("tile too small: need room for 63 code bits and sync bits")
+        if self.n_blocks <= code.n + 16:
+            raise ValueError(f"tile too small: need room for {code.n} code bits and sync bits")
         self.tile = tb * BLOCK * 2  # 픽셀 단위 타일 주기
         self._D = _dct_matrix()
 
         order = np.argsort(_keystream(key, b"perm", 4 * self.n_blocks).view(">u4"), kind="stable")
-        self.data_pos = order[: bch.N]       # 부호어 비트 i 가 놓이는 블록
-        self.sync_pos = order[bch.N:]        # 동기 템플릿 블록
+        self.data_pos = order[: code.n]      # 부호어 비트 i 가 놓이는 블록
+        self.sync_pos = order[code.n:]       # 동기 템플릿 블록
         self.sync_bits = (_keystream(key, b"sync", len(self.sync_pos)) & 1).astype(np.int8)
         self._ua = np.array([p[0][0] for p in PAIRS])
         self._va = np.array([p[0][1] for p in PAIRS])
@@ -116,14 +136,14 @@ class WatermarkEngine:
         return np.einsum("ji,bjk,kl->bil", self._D, coef, self._D)
 
     def codeword(self, token: bytes) -> np.ndarray:
-        """24비트 토큰 -> BCH(63,24) 부호어 (0/1, 길이 63)."""
-        return bch.encode(bch.token_to_bits(token))
+        """토큰 -> BCH 부호어 (0/1). 문서 프로파일은 24비트 -> 63비트, 중고거래는 64비트 -> 127비트."""
+        return self.code.encode(self.code.token_to_bits(token))
 
     # ------------------------------------------------------------------ 삽입
     def embed(self, image: np.ndarray, token: bytes, strength: float = 1.0) -> np.ndarray:
         """BGR(또는 Gray) uint8 이미지에 토큰을 삽입해 BGR uint8 로 반환. strength 는 margin 배율."""
-        if len(token) != TOKEN_BYTES:
-            raise ValueError(f"token must be {TOKEN_BYTES} bytes (24 bits)")
+        if len(token) != self.token_bytes:
+            raise ValueError(f"token must be {self.token_bytes} bytes ({self.code.k} bits)")
         img = _to_bgr(image)
         cfg = self.cfg
         tb = self.tb
@@ -230,9 +250,10 @@ class WatermarkEngine:
         r = self._prep(y)
         ny, nx = -(-H // T), -(-W // T)
         grids = [1] + [g for g in (2, 3) if min(ny, nx) >= 2 * g]
+        code = self.code
         for g in grids:
-            vote_sum = np.zeros(bch.N, np.float32)
-            diff_sum = np.zeros(bch.N, np.float32)
+            vote_sum = np.zeros(code.n, np.float32)
+            diff_sum = np.zeros(code.n, np.float32)
             n_votes, z2, locked, reps = 0, 0.0, 0, 0
             for ty in np.array_split(np.arange(ny), g):
                 for tx in np.array_split(np.arange(nx), g):
@@ -254,17 +275,21 @@ class WatermarkEngine:
             word = np.where(vote_sum != 0, vote_sum > 0, diff_sum > 0).astype(np.uint8)
             cand = ExtractResult(ok=False, sync_score=float(np.sqrt(z2)), regions_locked=locked, repetitions=reps)
             try:
-                msg, nerr = bch.decode(word)
+                msg, nerr = code.decode(word)
             except bch.BCHDecodeError:
                 if cand.sync_score > best.sync_score:
                     best = cand
                 continue
-            cw = bch.encode(msg).astype(np.float32) * 2 - 1
+            cw = code.encode(msg).astype(np.float32) * 2 - 1
             agree_votes = (vote_sum * cw + n_votes) / 2  # 부호어와 같은 방향의 표 수
-            cand.ok, cand.token, cand.corrected = True, bch.bits_to_token(msg), nerr
-            cand.ber = float(1 - agree_votes.sum() / max(n_votes * bch.N, 1))
+            cand.ok, cand.token, cand.corrected = True, code.bits_to_token(msg), nerr
+            cand.ber = float(1 - agree_votes.sum() / max(n_votes * code.n, 1))
             return cand
         return best
+
+    def decode_view(self, view: np.ndarray) -> ExtractResult:
+        """기하가 이미 삽입 당시와 맞춰진 Gray 이미지에서 바로 동기·다수결·BCH 복호."""
+        return self._decode_view(np.asarray(view, np.float32))
 
     def extract(
         self,
@@ -272,14 +297,60 @@ class WatermarkEngine:
         corners: Optional[Sequence[Sequence[float]]] = None,
         page_sizes: Optional[Iterable[Sequence[int]]] = None,
         deep: bool = False,
+        flip: bool = False,
+        detect_pages: bool = True,
     ) -> ExtractResult:
-        """유출 의심 이미지에서 토큰 추출.
+        """유출 의심 이미지에서 토큰 추출 (원본 없이 하는 블라인드 추출).
 
-        corners    : 사용자가 지정한 페이지 네 꼭짓점 (좌상,우상,우하,좌하). 없으면 자동 검출.
-        page_sizes : 삽입 당시 페이지 픽셀 크기 (W,H) 후보. 촬영본/리사이즈본 복원에 사용.
-        deep       : 배율을 모르는 사본에 대해 넓은 배율 탐색까지 수행.
+        corners      : 사용자가 지정한 페이지 네 꼭짓점 (좌상,우상,우하,좌하). 없으면 자동 검출.
+        page_sizes   : 삽입 당시 페이지 픽셀 크기 (W,H) 후보. 촬영본/리사이즈본 복원에 사용.
+        deep         : 배율을 모르는 사본에 대해 넓은 배율 탐색까지 수행.
+        flip         : 좌우 반전본도 시도 (도용 사진은 반전해 올리는 경우가 많다).
+        detect_pages : 페이지 경계 검출·원근 보정 단계를 수행 (문서 촬영본용. 사진에는 끈다).
         """
         img = _to_bgr(image)
+        best = ExtractResult(ok=False)
+        views = [("", img)] + ([("flip:", cv2.flip(img, 1))] if flip else [])
+        for prefix, view in views:
+            res = self._extract_blind(view, corners if not prefix else None, page_sizes, deep, detect_pages)
+            res.view = prefix + res.view
+            if res.ok:
+                return res
+            if res.sync_score > best.sync_score:
+                best = res
+        return best
+
+    def extract_with_reference(self, image: np.ndarray, reference, flip: bool = True,
+                               min_inliers: int = 15) -> Tuple[ExtractResult, Optional[Alignment]]:
+        """등록 원본과 특징점 정합으로 의심 이미지를 원본 좌표로 되돌린 뒤 추출 (논블라인드).
+
+        앱 화면 캡처(사진이 화면 일부에 축소·확대돼 들어감), 일부만 잘라 쓴 사진, 폰 화면 재촬영처럼
+        배율·위치·원근을 모르는 사본에 쓴다. reference 는 원본 이미지 또는 ReferenceFeatures.
+        반환: (추출 결과, 가장 많은 인라이어를 얻은 정합 — 워터마크가 안 나와도 시각적 일치 증거로 쓴다)
+        """
+        ref = reference if isinstance(reference, ReferenceFeatures) else ReferenceFeatures.of(reference)
+        img = _to_bgr(image)
+        best, best_align = ExtractResult(ok=False), None
+        views = [(False, img)] + ([(True, cv2.flip(img, 1))] if flip else [])
+        for flipped, view in views:
+            a = align(view, ref, min_inliers=min_inliers)
+            if a is None:
+                continue
+            a.flipped = flipped
+            if best_align is None or a.inliers > best_align.inliers:
+                best_align = a
+            label = f"ref{':flip' if flipped else ''}:inl{a.inliers}"
+            for s in (1.0, 0.995, 1.005):
+                v = a.view if s == 1.0 else cv2.resize(a.view, None, fx=s, fy=s, interpolation=cv2.INTER_LINEAR)
+                res = self._decode_view(v)
+                res.view = label + ("" if s == 1.0 else f":s{s}")
+                if res.ok:
+                    return res, a
+                if res.sync_score > best.sync_score:
+                    best = res
+        return best, best_align
+
+    def _extract_blind(self, img, corners, page_sizes, deep, detect_pages) -> ExtractResult:
         gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
         sizes = [(int(a), int(b)) for a, b in (page_sizes or [])]
         best = ExtractResult(ok=False)
@@ -313,8 +384,9 @@ class WatermarkEngine:
         quads = []  # 촬영본: 페이지 경계 -> 원근 보정
         if corners is not None:
             quads.append(("manual", np.asarray(corners, np.float32).reshape(4, 2), (0,)))
-        for k, auto in enumerate(detect_page_quads(img)):
-            quads.append((f"auto{k}", auto, (0, 2, 1, 3)))
+        if detect_pages:
+            for k, auto in enumerate(detect_page_quads(img)):
+                quads.append((f"auto{k}", auto, (0, 2, 1, 3)))
         for name, quad, rots in quads:
             for rot in rots:
                 q = np.roll(quad, -rot, axis=0)

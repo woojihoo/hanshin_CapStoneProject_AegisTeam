@@ -44,100 +44,96 @@ function fillTable(sel, rows) { const tb = $(sel + " tbody"); tb.replaceChildren
 /* ---------- 탭 ---------- */
 document.querySelectorAll("nav button").forEach((b) => b.addEventListener("click", () => {
   document.querySelectorAll("nav button").forEach((x) => x.classList.toggle("active", x === b));
-  for (const t of ["docs", "trace", "audit"]) $("#tab-" + t).classList.toggle("hidden", t !== b.dataset.tab);
+  for (const t of ["listings", "trace", "audit"]) $("#tab-" + t).classList.toggle("hidden", t !== b.dataset.tab);
   refresh();
 }));
 
-/* ---------- 문서 등록 · 발급 ---------- */
-let issueDocId = null;
-async function loadDocs() {
-  const docs = await getJSON("/api/documents");
-  $("#docEmpty").classList.toggle("hidden", docs.length > 0);
-  fillTable("#docTable", docs.map((d) => h("tr", null,
-    h("td", null, d.title, h("div", { class: "muted" }, d.filename)),
-    h("td", null, d.scenario === "c2c" ? "중고거래 사진" : "기업 문서", h("div", { class: "muted" }, d.doc_type_label || "")),
-    h("td", null, String(d.pages)), h("td", null, String(d.issued_count)), h("td", null, fmtTime(d.created_at)),
-    h("td", null, h("button", { class: "small", onclick: () => openIssue(d) }, "배포본 발급")))));
+/* ---------- 판매글 등록 ---------- */
+const thumbCache = new Map();  // 사진 ID -> object URL (API 키 헤더가 필요해 img src 로 직접 못 부른다)
+async function thumb(photoId) {
+  if (!thumbCache.has(photoId)) {
+    thumbCache.set(photoId, api(`/api/photos/${photoId}/marked`).then((r) => r.blob()).then((b) => URL.createObjectURL(b)));
+  }
+  return thumbCache.get(photoId);
 }
-function openIssue(d) {
-  issueDocId = d.id; $("#issueTitle").textContent = d.title;
-  $("#issueCard").classList.remove("hidden"); $("#issueForm").subject_id.focus();
+function findingText(f) {
+  const where = `${f.listing_no} #${f.photo_seq}`;
+  const who = f.same_seller ? "같은 판매자" : "다른 판매자";
+  return f.type === "watermark" ? `워터마크 검출: ${where} (${who})` : `유사 사진: ${where}, pHash 거리 ${f.phash_distance} (${who})`;
 }
-$("#issueCancel").addEventListener("click", () => $("#issueCard").classList.add("hidden"));
-$("#uploadForm").addEventListener("submit", (ev) => {
+function precheckPill(pc) {
+  if (!pc || !pc.findings.length) return h("span", { class: "pill ok" }, "이상 없음");
+  return h("span", { class: "pill " + (pc.suspected ? "bad" : "warn") },
+    pc.suspected ? "도용 의심" : "본인 사진 재사용");
+}
+function photoCell(p) {
+  const img = h("img", { class: "thumb", alt: `사진 ${p.seq}` });
+  thumb(p.id).then((u) => { img.src = u; }).catch(() => {});
+  const dl = h("a", { href: "#", onclick: async (ev) => {
+    ev.preventDefault();
+    const a = h("a", { href: await thumb(p.id), download: `${p.id}_wm.png` }); document.body.append(a); a.click(); a.remove();
+  } }, "게시본 받기");
+  const box = h("div", { class: "photo" }, img, h("div", null, h("code", null, p.token_ref)), precheckPill(p.precheck), dl);
+  if (p.precheck && p.precheck.findings.length) box.append(h("div", { class: "muted" }, p.precheck.findings.map(findingText).join(" / ")));
+  return box;
+}
+async function loadListings() {
+  const list = await getJSON("/api/listings");
+  $("#listingEmpty").classList.toggle("hidden", list.length > 0);
+  fillTable("#listingTable", list.map((l) => h("tr", null,
+    h("td", null, l.title, h("div", { class: "muted" }, l.listing_no)),
+    h("td", null, h("code", null, l.seller_ref)),
+    h("td", null, h("div", { class: "photos" }, ...l.photos.map(photoCell))),
+    h("td", null, fmtTime(l.created_at)))));
+}
+$("#listingForm").addEventListener("submit", (ev) => {
   ev.preventDefault();
   busy(ev.target, async () => {
-    await api("/api/documents", { method: "POST", body: new FormData(ev.target) });
-    ev.target.reset(); toast("원본을 등록했습니다."); await loadDocs();
-  });
-});
-$("#issueForm").addEventListener("submit", (ev) => {
-  ev.preventDefault();
-  busy(ev.target, async () => {
-    const res = await postJSON("/api/issue", { document_id: issueDocId, ...Object.fromEntries(new FormData(ev.target)) });
-    const cd = res.headers.get("Content-Disposition") || "";
-    const m = /filename\*=UTF-8''([^;]+)/.exec(cd);
-    const a = h("a", { href: URL.createObjectURL(await res.blob()), download: m ? decodeURIComponent(m[1]) : "watermarked" });
-    document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 10000);
-    toast("발급 완료 · 토큰 참조 " + res.headers.get("X-Token-Ref"));
-    ev.target.reset(); await loadDocs();
+    const r = await (await api("/api/listings", { method: "POST", body: new FormData(ev.target) })).json();
+    const flagged = r.photos.filter((p) => p.precheck.suspected);
+    $("#registerResult").replaceChildren(h("p", { class: flagged.length ? "warnline" : "muted" },
+      `${r.listing_no} 등록 · 사진 ${r.photos.length}장에 토큰 발급` + (flagged.length ? ` · 도용 의심 사진 ${flagged.length}장 (${flagged.map((p) => "#" + p.seq).join(", ")})` : "")));
+    toast("판매글을 등록했습니다."); ev.target.reset(); await loadListings();
   });
 });
 
-/* ---------- 역추적 ---------- */
-const canvas = $("#preview"), ctx = canvas.getContext("2d");
-let img = null, pts = [], viewScale = 1, lastTrace = null;
-function draw() {
-  if (!img) return;
-  ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-  if (!pts.length) return;
-  ctx.lineWidth = 2; ctx.strokeStyle = "#ff3b30"; ctx.fillStyle = "#ff3b30"; ctx.font = "bold 15px sans-serif";
-  ctx.beginPath();
-  pts.forEach(([x, y], i) => { const px = x * viewScale, py = y * viewScale; if (i) ctx.lineTo(px, py); else ctx.moveTo(px, py); });
-  if (pts.length === 4) ctx.closePath();
-  ctx.stroke();
-  pts.forEach(([x, y], i) => { ctx.beginPath(); ctx.arc(x * viewScale, y * viewScale, 5, 0, 7); ctx.fill(); ctx.fillText(String(i + 1), x * viewScale + 8, y * viewScale - 8); });
-}
+/* ---------- 도용 신고 분석 ---------- */
+let lastTrace = null;
 $("#traceFile").addEventListener("change", (ev) => {
-  const f = ev.target.files[0]; pts = [];
-  if (!f) return;
-  const im = new Image();
-  im.onload = () => {
-    img = im; viewScale = Math.min(1, 760 / im.naturalWidth);
-    canvas.width = Math.round(im.naturalWidth * viewScale); canvas.height = Math.round(im.naturalHeight * viewScale);
-    canvas.classList.remove("hidden"); draw();
-  };
-  im.onerror = () => toast("미리보기를 만들 수 없는 이미지입니다.", true);
-  im.src = URL.createObjectURL(f);
+  const f = ev.target.files[0], pv = $("#tracePreview");
+  if (!f) { pv.classList.add("hidden"); return; }
+  pv.src = URL.createObjectURL(f); pv.classList.remove("hidden");
 });
-canvas.addEventListener("click", (ev) => {
-  if (pts.length >= 4) return;
-  const r = canvas.getBoundingClientRect();
-  const k = canvas.width / r.width;  // CSS 축소 보정
-  pts.push([(ev.clientX - r.left) * k / viewScale, (ev.clientY - r.top) * k / viewScale]); draw();
-});
-$("#resetPts").addEventListener("click", () => { pts = []; draw(); });
 
-/* 논문 그림 2 의 판정 결과 네 가지 */
-const STATUS = {
-  identified: ["배포 대상 식별", "ok"],
-  undecidable: ["판정 불가 (재촬영)", "warn"],
-  unissued: ["미발급 토큰 (오탐 처리)", "warn"],
-  tampered: ["기록 위·변조 경고", "bad"],
-};
+const VERDICT_CLASS = { stolen: "bad", tampered: "bad", own_photo: "ok", origin_found: "ok", similar_only: "warn", no_evidence: "" };
+const STATUS_CLASS = { identified: "ok", undecidable: "warn", unissued: "warn", tampered: "bad" };
+const PATH_LABEL = { blind: "블라인드 추출", reference: "원본 특징점 정합" };
 const STEP = (v) => (v === null || v === undefined ? "—" : v ? "예" : "아니오");
 function showResult(t) {
   lastTrace = t;
-  const [label, cls] = STATUS[t.status] || [t.status, ""];
-  const rows = [["판정", h("span", { class: "pill " + cls }, label)]];
-  const st = t.detail.steps || {};
-  rows.push(["① BCH 복호 성공", STEP(st.bch_decoded)], ["② 발급 토큰", STEP(st.issued)], ["③ 해시 체인 무결", STEP(st.chain_intact)]);
-  if (t.status === "identified" || t.status === "tampered") {
-    rows.push(["토큰 참조(HMAC 색인)", h("code", null, t.token_ref)], ["원본", t.document ? t.document.title : "-"], ["발급 시각", fmtTime(t.issued_at)]);
+  const d = t.detail, st = d.steps || {};
+  const rows = [["도용 판정", h("span", { class: "pill " + (VERDICT_CLASS[t.verdict] || "") }, t.verdict_label)],
+    ["포렌식 판정", h("span", { class: "pill " + (STATUS_CLASS[t.status] || "") }, t.status_label)],
+    ["① BCH 복호 성공", STEP(st.bch_decoded)], ["② 발급 토큰", STEP(st.issued)], ["③ 해시 체인 무결", STEP(st.chain_intact)]];
+  if (t.original) {
+    rows.push(["원본 판매글", `${t.original.title} (${t.original.listing_no}) · 사진 #${t.original.photo_seq}`]);
+    if (t.original.precheck && t.original.precheck.suspected) {
+      rows.push(["주의", h("span", { class: "warnline" }, "이 원본 사진은 등록 때 도용 의심으로 표시됐습니다: " + t.original.precheck.findings.map(findingText).join(" / "))]);
+    }
   }
-  rows.push(["다수결 반복 수", String(t.detail.repetitions)], ["BCH 정정 비트", `${t.detail.bch_corrected_bits} / 7`],
-    ["개별 판정 BER", t.detail.bch_decoded === false ? "-" : (t.detail.ber * 100).toFixed(1) + " %"],
-    ["동기 점수", `${t.detail.sync_score} (잠긴 영역 ${t.detail.regions_locked})`], ["기하 가설", h("code", null, t.detail.view || "-")]);
+  if (t.token_ref) rows.push(["토큰 참조(HMAC 색인)", h("code", null, t.token_ref)], ["발급 시각", fmtTime(t.issued_at)]);
+  if (t.reported.listing_no || t.reported.same_seller !== null) {
+    rows.push(["신고 판매글", `${t.reported.listing_no || "(번호 없음)"}${t.reported.registered ? " · 등록된 판매글" : ""}`],
+      ["원 판매자와 같은가", STEP(t.reported.same_seller)]);
+  }
+  if (t.visual) {
+    rows.push(["시각 정합", `${t.visual.listing_no} #${t.visual.photo_seq} · 인라이어 ${t.visual.inliers} · 원본 면적 ${(t.visual.coverage * 100).toFixed(0)}% · 배율 ${t.visual.scale}${t.visual.flipped ? " · 좌우 반전" : ""}`]);
+  }
+  if (t.original && t.original.phash_distance !== null && t.original.phash_distance !== undefined) rows.push(["pHash 거리", `${t.original.phash_distance} / 64`]);
+  rows.push(["추출 경로", `${PATH_LABEL[d.path] || d.path} (정합 시도 ${d.candidates_checked}장)`],
+    ["다수결 반복 수", String(d.repetitions)], ["BCH 정정 비트", `${d.bch_corrected_bits} / ${d.bch_capacity}`],
+    ["개별 판정 BER", st.bch_decoded ? (d.ber * 100).toFixed(1) + " %" : "-"],
+    ["동기 점수", `${d.sync_score} (잠긴 영역 ${d.regions_locked})`], ["기하 가설", h("code", null, d.view || "-")]);
   const dl = h("dl");
   rows.forEach(([k, v]) => dl.append(h("dt", null, k), h("dd", null, v)));
   $("#resultBody").replaceChildren(dl); $("#revealBody").replaceChildren();
@@ -147,10 +143,10 @@ function showResult(t) {
 $("#traceForm").addEventListener("submit", (ev) => {
   ev.preventDefault();
   busy(ev.target, async () => {
-    if (pts.length && pts.length !== 4) throw new Error("꼭짓점은 4개를 모두 찍거나 초기화하세요.");
     const fd = new FormData();
     fd.append("file", $("#traceFile").files[0]);
-    if (pts.length === 4) fd.append("corners", JSON.stringify(pts));
+    fd.append("reported_listing_no", $("#reportedListing").value);
+    fd.append("reported_seller_id", $("#reportedSeller").value);
     fd.append("deep", $("#deep").checked ? "true" : "false");
     showResult(await (await api("/api/trace", { method: "POST", body: fd })).json());
     await loadTraces();
@@ -160,19 +156,22 @@ $("#revealForm").addEventListener("submit", (ev) => {
   ev.preventDefault();
   busy(ev.target, async () => {
     const r = await (await postJSON(`/api/traces/${lastTrace.trace_id}/reveal`, { reason: $("#reason").value })).json();
+    const names = { seller_id: "원 판매자 ID", listing_no: "판매글 번호", photo_seq: "사진 순서" };
     const dl = h("dl");
-    const names = { subject_id: "사번 / 판매글 ID", subject_name: "이름", department: "부서", note: "비고" };
-    for (const [k, v] of Object.entries(r.subject)) if (v) dl.append(h("dt", null, names[k] || k), h("dd", null, String(v)));
-    $("#revealBody").replaceChildren(h("h2", null, "열람된 수령자 정보"), dl);
+    for (const [k, v] of Object.entries(r.subject)) dl.append(h("dt", null, names[k] || k), h("dd", null, String(v)));
+    $("#revealBody").replaceChildren(h("h2", null, "열람된 원 판매자 정보"), dl);
     $("#reason").value = "";
   });
 });
 async function loadTraces() {
   const list = await getJSON("/api/traces");
-  fillTable("#traceTable", list.map((t) => { const [label, cls] = STATUS[t.status] || [t.status, ""]; return h("tr", null,
-    h("td", null, fmtTime(t.created_at)), h("td", null, h("span", { class: "pill " + cls }, label)),
-    h("td", null, String(t.detail.repetitions ?? "-")), h("td", null, t.status === "undecidable" ? "-" : (t.detail.ber * 100).toFixed(1) + " %"),
-    h("td", null, h("code", null, t.token_ref || "-")), h("td", null, String(t.detail.sync_score))); }));
+  fillTable("#traceTable", list.map((t) => h("tr", null,
+    h("td", null, fmtTime(t.created_at)),
+    h("td", null, h("span", { class: "pill " + (VERDICT_CLASS[t.verdict] || "") }, t.verdict_label)),
+    h("td", null, t.detail.original ? `${t.detail.original.listing_no} #${t.detail.original.photo_seq}` : "-"),
+    h("td", null, t.reported_listing_no || "-"),
+    h("td", null, PATH_LABEL[t.detail.path] || t.detail.path || "-"),
+    h("td", null, h("code", null, t.token_ref || "-")))));
 }
 
 /* ---------- 감사 로그 ---------- */
@@ -194,10 +193,10 @@ $("#verifyBtn").addEventListener("click", async () => {
 async function refresh() {
   if (!keyInput.value) { toast("오른쪽 위에 관리자 API 키를 입력하세요."); return; }
   const tab = document.querySelector("nav button.active").dataset.tab;
-  try { await ({ docs: loadDocs, trace: loadTraces, audit: loadAudit })[tab](); } catch (e) { toast(e.message, true); }
+  try { await ({ listings: loadListings, trace: loadTraces, audit: loadAudit })[tab](); } catch (e) { toast(e.message, true); }
 }
 fetch("/api/health").then((r) => r.json()).then((j) => {
   const el = $("#health");
-  el.textContent = j.pdf ? "서버 정상" : "서버 정상 · PDF 불가(라이브러리 없음)"; el.className = "pill " + (j.pdf ? "ok" : "warn");
+  el.textContent = `서버 정상 · ${j.code} (${j.token_bits}비트)`; el.className = "pill ok";
 }).catch(() => { $("#health").textContent = "서버 연결 실패"; $("#health").className = "pill bad"; });
 refresh();

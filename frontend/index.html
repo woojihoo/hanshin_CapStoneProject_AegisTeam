@@ -3,14 +3,14 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>포렌식 마킹 관제 포털</title>
+<title>중고거래 사진 도용 추적 관제 포털</title>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <header>
   <div>
-    <h1>포렌식 마킹 관제 포털</h1>
-    <p class="sub">가명 토큰 기반 비가시성 워터마크 · 유출 역추적</p>
+    <h1>중고거래 사진 도용 추적 관제 포털</h1>
+    <p class="sub">사진별 64비트 가명 토큰 · 비가시성 워터마크 · 도용 신고 분석</p>
   </div>
   <div class="key">
     <label for="apiKey">관리자 API 키</label>
@@ -20,71 +20,66 @@
 </header>
 
 <nav>
-  <button data-tab="docs" class="active">문서 등록 · 배포</button>
-  <button data-tab="trace">유출 역추적</button>
+  <button data-tab="listings" class="active">판매글 등록</button>
+  <button data-tab="trace">도용 신고 분석</button>
   <button data-tab="audit">감사 로그</button>
 </nav>
 
 <main>
-  <section id="tab-docs">
+  <section id="tab-listings">
     <div class="card">
-      <h2>원본 등록</h2>
-      <form id="uploadForm" class="row">
-        <input type="file" name="file" accept=".pdf,.png,.jpg,.jpeg,.bmp,.webp" required>
-        <input type="text" name="title" placeholder="제목 (선택)">
-        <select name="scenario">
-          <option value="document">기업 문서 (사용자별 토큰)</option>
-          <option value="c2c">중고거래 사진 (판매글별 토큰)</option>
+      <h2>판매글 등록</h2>
+      <p class="muted">사진마다 무작위 64비트 토큰을 발급해 워터마크를 넣은 게시본을 만듭니다. 판매자 ID 는 AES-GCM 으로 암호화돼
+        해시 체인 발급 원장에만 저장되고, 사진에는 토큰만 들어갑니다. 넣기 전에 다른 판매자의 사진인지 먼저 검사합니다.</p>
+      <form id="listingForm" class="row">
+        <input name="listing_no" placeholder="판매글 번호 (필수)" required>
+        <input name="title" placeholder="제목 (선택)">
+        <input name="seller_id" placeholder="판매자 ID (필수)" required>
+        <input type="file" name="photos" accept=".png,.jpg,.jpeg,.bmp,.webp" multiple required>
+        <select name="on_conflict" title="등록 전 검사에서 도용 의심이 나왔을 때">
+          <option value="flag">도용 의심이면 표시만</option>
+          <option value="reject">도용 의심이면 등록 거부</option>
         </select>
         <button type="submit">등록</button>
       </form>
+      <div id="registerResult"></div>
     </div>
     <div class="card">
-      <h2>등록된 원본</h2>
-      <table id="docTable"><thead><tr>
-        <th>제목</th><th>유형</th><th>페이지</th><th>발급 수</th><th>등록 시각</th><th></th>
+      <h2>등록된 판매글</h2>
+      <table id="listingTable"><thead><tr>
+        <th>판매글</th><th>판매자 참조</th><th>사진 (토큰 참조 · 등록 전 검사)</th><th>등록 시각</th>
       </tr></thead><tbody></tbody></table>
-      <p id="docEmpty" class="muted">등록된 원본이 없습니다.</p>
-    </div>
-    <div class="card hidden" id="issueCard">
-      <h2>배포본 발급 — <span id="issueTitle"></span></h2>
-      <p class="muted">입력한 수령자 정보는 AES-GCM으로 암호화되어 해시 체인 발급 원장에만 저장되고, 파일에는 무작위 24비트 토큰만 삽입됩니다.</p>
-      <form id="issueForm" class="row">
-        <input name="subject_id" placeholder="사번 / 판매글 ID (필수)" required>
-        <input name="subject_name" placeholder="이름 (선택)">
-        <input name="department" placeholder="부서 (선택)">
-        <input name="note" placeholder="비고 (선택)">
-        <button type="submit">발급 후 내려받기</button>
-        <button type="button" class="ghost" id="issueCancel">닫기</button>
-      </form>
+      <p id="listingEmpty" class="muted">등록된 판매글이 없습니다.</p>
     </div>
   </section>
 
   <section id="tab-trace" class="hidden">
     <div class="card">
-      <h2>유출 의심 이미지 분석</h2>
+      <h2>도용 신고 이미지 분석</h2>
+      <p class="muted">신고된 판매글의 사진, 앱 화면 캡처, 다른 폰으로 다시 찍은 사진을 올리세요. 신고된 판매글 번호(등록된 판매글이면 그 판매자로 비교)
+        또는 신고 대상 판매자 ID 를 넣으면 원 판매자와 같은지 비교해 도용 여부를 판정합니다.</p>
       <form id="traceForm" class="row">
         <input type="file" id="traceFile" accept="image/*" required>
-        <label class="check"><input type="checkbox" id="deep"> 정밀 탐색 (배율이 바뀐 사본, 느림)</label>
-        <button type="submit">역추적 실행</button>
+        <input id="reportedListing" placeholder="신고된 판매글 번호 (선택)">
+        <input id="reportedSeller" placeholder="신고 대상 판매자 ID (선택)">
+        <label class="check"><input type="checkbox" id="deep"> 정밀 탐색 (느림)</label>
+        <button type="submit">분석 실행</button>
       </form>
-      <p class="muted">촬영본에서 페이지가 자동 검출되지 않으면, 미리보기에서 페이지의 네 꼭짓점을
-        <b>좌상 → 우상 → 우하 → 좌하</b> 순서로 클릭하세요. <button type="button" class="ghost small" id="resetPts">꼭짓점 초기화</button></p>
-      <canvas id="preview" class="hidden"></canvas>
+      <img id="tracePreview" class="preview hidden" alt="분석할 이미지 미리보기">
     </div>
     <div class="card hidden" id="resultCard">
       <h2>분석 결과</h2>
       <div id="resultBody"></div>
       <form id="revealForm" class="row hidden">
-        <input id="reason" placeholder="신원 열람 사유 (5자 이상, 감사 로그에 기록됨)" required minlength="5">
-        <button type="submit" class="danger">신원 열람</button>
+        <input id="reason" placeholder="원 판매자 열람 사유 (5자 이상, 감사 로그에 기록됨)" required minlength="5">
+        <button type="submit" class="danger">원 판매자 열람</button>
       </form>
       <div id="revealBody"></div>
     </div>
     <div class="card">
       <h2>분석 이력</h2>
       <table id="traceTable"><thead><tr>
-        <th>시각</th><th>판정</th><th>반복 수</th><th>BER</th><th>토큰 참조</th><th>동기 점수</th>
+        <th>시각</th><th>판정</th><th>원본 판매글</th><th>신고 판매글</th><th>경로</th><th>토큰 참조</th>
       </tr></thead><tbody></tbody></table>
     </div>
   </section>
